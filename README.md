@@ -1,23 +1,8 @@
 # DEL HAFRİYAT — Kurumsal Web Sitesi ve Yönetici Paneli
 
-DEL HAFRİYAT (`delharifyat.com`) için siyah, sarı ve beyaz renk paletiyle tasarlanmış; bilgisayar ve mobil cihazlara özel ayrı arayüzlere sahip kurumsal web sitesi ve `/admin` yönetici paneli.
+DEL HAFRİYAT (`delharifyat.com`) için hazırlanmış kurumsal web sitesi ve güvenli `/admin` yönetici paneli.
 
-## Özellikler
-
-- **Masaüstü & Mobil Özel Arayüzler**: Masaüstü (`1440px+`) için kurumsal mimari düzen; mobil (`<768px`) için başparmak erişimli alt sekme çubuğu, yatay kaydırılabilir kartlar ve hızlı arama çekmecesi.
-- **Güvenli `/admin` Yönetici Paneli**: Google ile oturum açma ve sunucu taraflı Firebase ID Token doğrulamasıyla yalnızca yetkili site sahibine açıktır.
-- **Gerçek Veritabanı (Firestore) Yönetimi**:
-  - Ana sayfa yazıları ve istatistikler
-  - Hizmetler (ekle, düzenle, sil)
-  - Makine parkuru ve filo durumları
-  - Fotoğraf galerisi (kategori filtreli, lightbox destekli)
-  - İletişim bilgileri ve yetkili telefon rehberi
-  - Müşteri mesajları gelen kutusu (okundu/yanıtlandı durumları)
-  - Ziyaretçi istatistikleri ve cihaz dağılım grafikleri
-  - IP adresi engelleme sistemi (sunucu middleware ile anlık HTTP 403 engelleme)
-- **Sunucu Taraflı Güvenlik (`server.ts`)**: IP doğrulama, kayan pencereli hız sınırlama (rate limiting), güvenlik başlıkları, spam honeypot kontrolü, Zod girdi doğrulama ve kimlik doğrulamalı yönetim API uçları.
-
-## Kurulum ve Çalıştırma
+## Yerel Geliştirme
 
 ```bash
 npm install
@@ -26,14 +11,24 @@ npm run dev
 
 Ortam değişkenleri için `.env.example` dosyasını `.env` olarak kopyalayıp değerleri doldurun.
 
-## Test ve Derleme
+## Doğrulama ve Derleme
 
 ```bash
-npm run test
 npm run lint
+npm run lint:rules
+npm run test
 npm run build
 ```
 
-## GitHub Senkronizasyonu
+Üretim sunucusunu başlatmak için:
 
-Proje standart Git / GitHub yapısına uygundur. `.env` ve gizli anahtar dosyaları `.gitignore` ile hariç tutulmuştur.
+```bash
+npm start
+```
+
+## GitHub'dan Yayınlama
+
+- **GitHub Actions CI**: `.github/workflows/ci.yml` her `push` ve `pull_request` işleminde istemci/sunucu tip kontrolü, Firestore güvenlik kuralları denetimi, birim testleri ve üretim derlemesini otomatik çalıştırır.
+- **Full-Stack Yayın (Cloud Run / Render / Railway / VPS)**: Depodaki `Dockerfile` veya doğrudan `npm install && npm run build` ardından `npm start` komutlarıyla yayınlanabilir. Sunucu `dist/` ve `dist-server/server.mjs` çıktılarıyla `devDependencies` olmadan çalışır.
+- **Ortam Değişkenleri**: Yayın platformunuzda `.env.example` dosyasındaki `ADMIN_EMAIL`, `APP_URL`, `PORT` ve isteğe bağlı `FIREBASE_PROJECT_ID` / `GEMINI_API_KEY` değerlerini tanımlayın.
+- **Firestore Kuralları**: `firebase.json` ve `.firebaserc` yapılandırması hazırdır; `firebase deploy --only firestore:rules` komutuyla kurallar güncellenebilir.

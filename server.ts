@@ -21,14 +21,20 @@ import { contactFormSchema, getTodayDateKey } from './src/utils/validation';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const rootDir =
+  path.basename(__dirname) === 'dist-server'
+    ? path.resolve(__dirname, '..')
+    : __dirname;
 
 const PORT = Number(process.env.PORT || 3000);
-const isProduction = process.env.NODE_ENV === 'production';
+const isBundledServer =
+  path.basename(__filename).endsWith('.mjs') || path.basename(__filename).endsWith('.js');
+const isProduction = process.env.NODE_ENV === 'production' || isBundledServer;
 
 // Load Firebase projectId from firebase-applet-config.json (verifyIdToken requires NO IAM)
 let firebaseProjectId = process.env.FIREBASE_PROJECT_ID || '';
 try {
-  const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+  const cfgPath = path.resolve(rootDir, 'firebase-applet-config.json');
   if (fs.existsSync(cfgPath)) {
     const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { projectId?: string };
     if (parsed.projectId) firebaseProjectId = parsed.projectId;
@@ -437,6 +443,22 @@ async function startServer() {
     res.status(201).json({ ok: true, rule: record });
   });
 
+  app.delete('/api/admin/blocked-ips', requireAdmin, (req, res) => {
+    const rawIp =
+      typeof req.query.ip === 'string'
+        ? req.query.ip
+        : typeof req.body?.ip === 'string'
+          ? req.body.ip
+          : '';
+    if (!rawIp) {
+      res.status(400).json({ error: 'Silinecek IP adresi belirtilmedi.' });
+      return;
+    }
+    const targetIp = normalizeIp(rawIp);
+    blockedIpRules.delete(targetIp);
+    res.json({ ok: true, removed: targetIp });
+  });
+
   app.delete('/api/admin/blocked-ips/:ip', requireAdmin, (req, res) => {
     const targetIp = normalizeIp(decodeURIComponent(req.params.ip || ''));
     blockedIpRules.delete(targetIp);
@@ -478,9 +500,19 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    const distDir = path.resolve(rootDir, 'dist');
+    app.use(
+      express.static(distDir, {
+        maxAge: '1h',
+        setHeaders(res, filePath) {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
