@@ -1,0 +1,6 @@
+{
+  "name": "DEL HAFRİYAT — Kurumsal Web Sitesi",
+  "description": "İnşaat, enerji, altyapı ve kontrollü yıkım alanında kurumsal hafriyat çözümleri sunan DEL HAFRİYAT web sitesi ve güvenli yönetici paneli.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
