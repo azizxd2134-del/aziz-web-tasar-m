@@ -28,6 +28,43 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          // Copy CNAME into dist/ so custom domain is preserved on GitHub Pages
+          const cnameSrc = path.resolve(configDir, 'CNAME');
+          const cnameDest = path.resolve(distDir, 'CNAME');
+          if (fs.existsSync(distDir) && fs.existsSync(cnameSrc)) {
+            fs.copyFileSync(cnameSrc, cnameDest);
+          }
+          // Generate GitHub Pages SPA fallback so direct /admin requests work without 404
+          const fallback404 = path.resolve(distDir, '404.html');
+          if (fs.existsSync(distDir)) {
+            fs.writeFileSync(
+              fallback404,
+              `<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DEL HAFRİYAT</title>
+    <script>
+      (function () {
+        var l = window.location;
+        var target = l.pathname + l.search + l.hash;
+        if (target && target.charAt(0) === '/' && target.indexOf('//') !== 0) {
+          l.replace('/?__spa_path=' + encodeURIComponent(target));
+        } else {
+          l.replace('/');
+        }
+      })();
+    </script>
+  </head>
+  <body style="background:#0A0A0A;color:#FFFFFF;font-family:sans-serif;padding:2rem;">
+    Yönlendiriliyor...
+  </body>
+</html>
+`,
+              'utf8'
+            );
+          }
         },
       },
     ],

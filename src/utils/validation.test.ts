@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildDailySeriesFromLogs,
   contactFormSchema,
   isSafeMediaUrl,
+  isValidIpRuleClient,
   sanitizePlainText,
+  sanitizeReferrerClient,
+  toIsoTimestamp,
   toPhoneHref,
   toSafeDocId,
 } from './validation';
@@ -83,4 +87,31 @@ test('helper utilities sanitize ids, text, paths, and phone links', () => {
   assert.equal(detectDeviceType('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)'), 'mobile');
   assert.equal(detectDeviceType('Mozilla/5.0 (X11; Linux x86_64)'), 'desktop');
   assert.equal(sanitizePlainText('  DEL HAFRİYAT \u0007 ', 20), 'DEL HAFRİYAT');
+});
+
+test('static-host helpers validate IP rules, referrers, timestamps, and 7-day chart series', () => {
+  assert.equal(isValidIpRuleClient('185.44.12.9'), true);
+  assert.equal(isValidIpRuleClient('10.0.0.0/24'), true);
+  assert.equal(isValidIpRuleClient('999.0.0.1'), false);
+  assert.equal(sanitizeReferrerClient('https://www.google.com/search?q=del'), 'www.google.com');
+  assert.equal(sanitizeReferrerClient('javascript:alert(1)'), 'Doğrudan');
+  assert.equal(sanitizeReferrerClient(''), 'Doğrudan');
+
+  assert.equal(
+    toIsoTimestamp({ toDate: () => new Date('2026-12-20T10:00:00.000Z') }),
+    '2026-12-20T10:00:00.000Z'
+  );
+  assert.equal(toIsoTimestamp(null, '2026-12-25'), '2026-12-25T12:00:00.000Z');
+
+  const series = buildDailySeriesFromLogs(
+    [
+      { dateKey: '2026-12-29', deviceType: 'desktop' },
+      { dateKey: '2026-12-29', deviceType: 'mobile' },
+      { dateKey: '2026-12-27', deviceType: 'mobile' },
+    ],
+    new Date('2026-12-29T12:00:00.000Z')
+  );
+  assert.equal(series.length, 7);
+  assert.deepEqual(series[6], { date: '2026-12-29', total: 2, desktop: 1, mobile: 1 });
+  assert.deepEqual(series[4], { date: '2026-12-27', total: 1, desktop: 0, mobile: 1 });
 });

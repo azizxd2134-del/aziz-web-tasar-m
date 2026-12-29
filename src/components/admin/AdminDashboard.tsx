@@ -33,6 +33,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useSiteData } from '../../contexts/SiteDataContext';
 import {
   adminApiFetch,
+  ApiUnavailableError,
   db,
   handleFirestoreError,
   OperationType,
@@ -50,11 +51,14 @@ import type {
   VisitorLogItem,
 } from '../../types/site';
 import {
+  buildDailySeriesFromLogs,
   gallerySchema,
+  isValidIpRuleClient,
   machineSchema,
   sanitizePlainText,
   serviceSchema,
   siteContentSchema,
+  toIsoTimestamp,
   toSafeDocId,
 } from '../../utils/validation';
 import { SafeImage } from '../SafeImage';
@@ -176,35 +180,52 @@ export function AdminDashboard({ onBackHome }: AdminDashboardProps) {
 
   const loadProtectedData = useCallback(async () => {
     try {
-      const [msgSnap, ipSnap, visSnap, statusRes, analyticsRes] = await Promise.all([
+      const [msgRes, ipRes, visRes] = await Promise.allSettled([
         getDocs(query(collection(db, 'messages'), orderBy('createdAt', 'desc'), limit(100))),
         getDocs(query(collection(db, 'blocked_ips'), orderBy('createdAt', 'desc'), limit(200))),
         getDocs(query(collection(db, 'visitor_logs'), orderBy('createdAt', 'desc'), limit(150))),
-        adminApiFetch<{ clientIp?: string }>('/api/admin/status'),
-        adminApiFetch<ServerAnalyticsSnapshot>('/api/admin/analytics'),
       ]);
 
-      setMessages(
-        msgSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CustomerMessage, 'id'>) }))
-      );
+      if (msgRes.status === 'fulfilled') {
+        setMessages(
+          msgRes.value.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CustomerMessage, 'id'>) }))
+        );
+      }
 
-      const loadedIps = ipSnap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<BlockedIpItem, 'id'>),
-      }));
-      setBlockedIps(loadedIps);
+      let loadedIps: BlockedIpItem[] = [];
+      if (ipRes.status === 'fulfilled') {
+        loadedIps = ipRes.value.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<BlockedIpItem, 'id'>),
+        }));
+        setBlockedIps(loadedIps);
+      }
 
-      setVisitorLogs(
-        visSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<VisitorLogItem, 'id'>) }))
-      );
+      if (visRes.status === 'fulfilled') {
+        setVisitorLogs(
+          visRes.value.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<VisitorLogItem, 'id'>) }))
+        );
+      }
 
-      if (statusRes.clientIp) setAdminIp(statusRes.clientIp);
-      setServerAnalytics(analyticsRes);
+      // Optional Express server enrichment (gracefully skipped on static GitHub Pages)
+      try {
+        const [statusRes, analyticsRes] = await Promise.all([
+          adminApiFetch<{ clientIp?: string }>('/api/admin/status'),
+          adminApiFetch<ServerAnalyticsSnapshot>('/api/admin/analytics'),
+        ]);
+        if (statusRes.clientIp) setAdminIp(statusRes.clientIp);
+        setServerAnalytics(analyticsRes);
 
-      // Keep server-side Express IP blocking middleware synchronized with Firestore
-      await syncBlockedIpsToServer(
-        loadedIps.map((b) => ({ ip: b.ip, reason: b.reason, blockedBy: b.blockedBy }))
-      );
+        await syncBlockedIpsToServer(
+          loadedIps.map((b) => ({ ip: b.ip, reason: b.reason, blockedBy: b.blockedBy }))
+        );
+      } catch (apiError) {
+        if (apiError instanceof ApiUnavailableError) {
+          setServerAnalytics(null);
+        } else {
+          console.error('Sunucu istatistikleri alınamadı:', apiError);
+        }
+      }
     } catch (error) {
       console.error('Yönetici verileri yüklenemedi:', error);
     }
@@ -349,26 +370,39 @@ export function AdminDashboard({ onBackHome }: AdminDashboardProps) {
   async function handleBlockIp(ipToBlock: string, reasonText: string) {
     const cleanIp = ipToBlock.trim();
     if (!cleanIp) return;
+    if (!isValidIpRuleClient(cleanIp)) {
+      flash('err', 'Geçerli bir IPv4, IPv6 veya CIDR adresi giriniz.');
+      return;
+    }
     setBusy(true);
+    const safeId = toSafeDocId(`ip_${cleanIp}`);
+    const record = {
+      ip: sanitizePlainText(cleanIp, 64),
+      reason: sanitizePlainText(reasonText || 'Yönetici tarafından engellendi', 240),
+      blockedBy: sanitizePlainText(user?.email || 'admin', 120),
+      createdAt: serverTimestamp(),
+    };
     try {
-      // 1. Validate and enforce immediately on Express server
-      await adminApiFetch('/api/admin/blocked-ips', {
-        method: 'POST',
-        body: JSON.stringify({
-          ip: cleanIp,
-          reason: reasonText || 'Yönetici tarafından engellendi',
-        }),
-      });
-
-      // 2. Persist in Firestore blocked_ips
-      const safeId = toSafeDocId(`ip_${cleanIp}`);
-      const record = {
-        ip: sanitizePlainText(cleanIp, 64),
-        reason: sanitizePlainText(reasonText || 'Yönetici tarafından engellendi', 240),
-        blockedBy: sanitizePlainText(user?.email || 'admin', 120),
-        createdAt: serverTimestamp(),
-      };
+      // 1. Persist in Firestore blocked_ips (works on both Express & GitHub Pages)
       await setDoc(doc(db, 'blocked_ips', safeId), record);
+
+      // 2. Enforce immediately on Express server when backend API is available
+      let serverEnforced = false;
+      try {
+        await adminApiFetch('/api/admin/blocked-ips', {
+          method: 'POST',
+          body: JSON.stringify({
+            ip: cleanIp,
+            reason: record.reason,
+          }),
+        });
+        serverEnforced = true;
+      } catch (apiError) {
+        if (!(apiError instanceof ApiUnavailableError)) {
+          await deleteDoc(doc(db, 'blocked_ips', safeId)).catch(() => undefined);
+          throw apiError;
+        }
+      }
 
       setBlockedIps((prev) => {
         const next = prev.filter((b) => b.id !== safeId);
@@ -377,7 +411,12 @@ export function AdminDashboard({ onBackHome }: AdminDashboardProps) {
       });
       setNewBlockIp('');
       setNewBlockReason('');
-      flash('ok', `${cleanIp} adresi veritabanına kaydedildi ve sunucuda engellendi.`);
+      flash(
+        'ok',
+        serverEnforced
+          ? `${cleanIp} adresi veritabanına kaydedildi ve sunucuda engellendi.`
+          : `${cleanIp} adresi Firestore veritabanına kaydedildi.`
+      );
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'IP engellenemedi.');
     } finally {
@@ -388,10 +427,16 @@ export function AdminDashboard({ onBackHome }: AdminDashboardProps) {
   async function handleUnblockIp(item: BlockedIpItem) {
     setBusy(true);
     try {
-      await adminApiFetch(`/api/admin/blocked-ips/${encodeURIComponent(item.ip)}`, {
-        method: 'DELETE',
-      });
       await deleteDoc(doc(db, 'blocked_ips', item.id));
+      try {
+        await adminApiFetch(`/api/admin/blocked-ips?ip=${encodeURIComponent(item.ip)}`, {
+          method: 'DELETE',
+        });
+      } catch (apiError) {
+        if (!(apiError instanceof ApiUnavailableError)) {
+          throw apiError;
+        }
+      }
       setBlockedIps((prev) => prev.filter((b) => b.id !== item.id));
       flash('ok', `${item.ip} engel listesinden kaldırıldı.`);
     } catch (err) {
@@ -427,6 +472,20 @@ export function AdminDashboard({ onBackHome }: AdminDashboardProps) {
     ...visitorLogs.map((v) => v.ip),
     ...(serverAnalytics?.recentLogs || []).map((l) => l.ip),
   ]);
+  const dailySeries =
+    serverAnalytics?.dailySeries && serverAnalytics.dailySeries.length > 0
+      ? serverAnalytics.dailySeries
+      : buildDailySeriesFromLogs(visitorLogs);
+  const recentLogs =
+    serverAnalytics?.recentLogs && serverAnalytics.recentLogs.length > 0
+      ? serverAnalytics.recentLogs
+      : visitorLogs.slice(0, 50).map((log) => ({
+          ip: log.ip,
+          path: log.path,
+          deviceType: log.deviceType,
+          referrer: log.referrer,
+          timestamp: toIsoTimestamp(log.createdAt, log.dateKey),
+        }));
   const unreadMessages = messages.filter((m) => m.status === 'Yeni').length;
 
   const inputClass =
@@ -1417,7 +1476,7 @@ export function AdminDashboard({ onBackHome }: AdminDashboardProps) {
                 <h2 className="font-display text-2xl font-bold mb-4">
                   Son 7 Günlük Ziyaret Dağılımı
                 </h2>
-                <VisitorChart data={serverAnalytics?.dailySeries || []} />
+                <VisitorChart data={dailySeries} />
               </div>
 
               <div className="bg-[#141414] border border-neutral-800 overflow-hidden">
@@ -1436,14 +1495,14 @@ export function AdminDashboard({ onBackHome }: AdminDashboardProps) {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-neutral-800/80 font-mono tabular-nums">
-                      {(serverAnalytics?.recentLogs || []).length === 0 ? (
+                      {recentLogs.length === 0 ? (
                         <tr>
                           <td colSpan={5} className="py-8 text-center text-neutral-400 font-sans">
                             Henüz ziyaretçi kaydı bulunmuyor.
                           </td>
                         </tr>
                       ) : (
-                        (serverAnalytics?.recentLogs || []).map((log, i) => (
+                        recentLogs.map((log, i) => (
                           <tr key={`${log.ip}-${i}`}>
                             <td className="py-3 px-4 text-[#FACC15]">{log.ip}</td>
                             <td className="py-3 px-4 text-neutral-200">{log.path}</td>

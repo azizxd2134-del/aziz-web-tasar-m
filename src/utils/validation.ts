@@ -77,6 +77,83 @@ export function getTodayDateKey(date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+const IPV4_RULE_REGEX = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(\/(\d{1,2}))?$/;
+const IPV6_RULE_REGEX = /^[0-9a-fA-F:]{2,45}(\/\d{1,3})?$/;
+
+export function isValidIpRuleClient(rawRule: string): boolean {
+  const rule = rawRule.trim();
+  if (!rule || rule.length > BLUEPRINT_LIMITS.ip) return false;
+  const v4Match = rule.match(IPV4_RULE_REGEX);
+  if (v4Match) {
+    const octets = [Number(v4Match[1]), Number(v4Match[2]), Number(v4Match[3]), Number(v4Match[4])];
+    if (octets.some((o) => o < 0 || o > 255)) return false;
+    if (v4Match[6] !== undefined) {
+      const prefix = Number(v4Match[6]);
+      if (prefix < 0 || prefix > 32) return false;
+    }
+    return true;
+  }
+  return IPV6_RULE_REGEX.test(rule);
+}
+
+export function sanitizeReferrerClient(rawRef: string | undefined | null): string {
+  if (!rawRef) return 'Doğrudan';
+  const trimmed = rawRef.trim();
+  if (!trimmed) return 'Doğrudan';
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'Doğrudan';
+    return url.hostname.slice(0, 240);
+  } catch {
+    return 'Doğrudan';
+  }
+}
+
+export function toIsoTimestamp(value: unknown, fallbackDateKey?: string): string {
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = new Date(value);
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
+  }
+  if (value && typeof value === 'object') {
+    const maybeTs = value as { toDate?: () => Date; seconds?: number };
+    if (typeof maybeTs.toDate === 'function') {
+      const d = maybeTs.toDate();
+      if (!Number.isNaN(d.getTime())) return d.toISOString();
+    }
+    if (typeof maybeTs.seconds === 'number') {
+      return new Date(maybeTs.seconds * 1000).toISOString();
+    }
+  }
+  if (fallbackDateKey && DATE_KEY_REGEX.test(fallbackDateKey)) {
+    return `${fallbackDateKey}T12:00:00.000Z`;
+  }
+  return new Date().toISOString();
+}
+
+export function buildDailySeriesFromLogs(
+  logs: Array<{ dateKey: string; deviceType: 'desktop' | 'mobile' }>,
+  today = new Date()
+): Array<{ date: string; total: number; desktop: number; mobile: number }> {
+  const buckets = new Map<string, { desktop: number; mobile: number }>();
+  for (let i = 6; i >= 0; i -= 1) {
+    const day = new Date(today);
+    day.setDate(today.getDate() - i);
+    buckets.set(getTodayDateKey(day), { desktop: 0, mobile: 0 });
+  }
+  for (const log of logs) {
+    const bucket = buckets.get(log.dateKey);
+    if (!bucket) continue;
+    if (log.deviceType === 'mobile') bucket.mobile += 1;
+    else bucket.desktop += 1;
+  }
+  return Array.from(buckets.entries()).map(([date, counts]) => ({
+    date,
+    total: counts.desktop + counts.mobile,
+    desktop: counts.desktop,
+    mobile: counts.mobile,
+  }));
+}
+
 export const contactFormSchema = z.object({
   senderName: z
     .string()

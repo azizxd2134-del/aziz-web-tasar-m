@@ -55,7 +55,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (msg.includes('popup-closed-by-user')) {
         setAuthError('Giriş penceresi kapatıldı.');
       } else if (msg.includes('unauthorized-domain')) {
-        setAuthError('Bu alan adı Firebase kimlik doğrulaması için henüz yetkilendirilmemiş.');
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        setAuthError(
+          `Bu alan adı (${host}) Firebase kimlik doğrulaması için henüz yetkilendirilmemiş. Firebase Console > Authentication > Settings > Authorized domains listesine "${host}" adresini ekleyin.`
+        );
       } else {
         setAuthError('Google ile giriş sırasında bir hata oluştu. Lütfen tekrar deneyin.');
       }

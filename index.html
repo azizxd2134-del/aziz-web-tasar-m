@@ -22,6 +22,15 @@
       href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Public+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
+    <script>
+      (function () {
+        var params = new URLSearchParams(window.location.search);
+        var spaPath = params.get('__spa_path');
+        if (spaPath && spaPath.charAt(0) === '/' && spaPath.indexOf('//') !== 0) {
+          window.history.replaceState(null, '', spaPath);
+        }
+      })();
+    </script>
   </head>
   <body class="bg-[#0A0A0A] text-[#0A0A0A] antialiased selection:bg-[#FACC15] selection:text-[#0A0A0A]">
     <div id="root"></div>

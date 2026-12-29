@@ -75,6 +75,13 @@ export async function testConnection(): Promise<boolean> {
   }
 }
 
+export class ApiUnavailableError extends Error {
+  constructor(message = 'Sunucu API servisi bu barındırma ortamında kullanılamıyor.') {
+    super(message);
+    this.name = 'ApiUnavailableError';
+  }
+}
+
 export async function adminApiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   const user = auth.currentUser;
   const token = user ? await user.getIdToken() : '';
@@ -85,7 +92,20 @@ export async function adminApiFetch<T>(url: string, options: RequestInit = {}): 
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  const response = await fetch(url, { ...options, headers });
+  let response: Response;
+  try {
+    response = await fetch(url, { ...options, headers });
+  } catch {
+    throw new ApiUnavailableError();
+  }
+  const contentType = response.headers.get('content-type') || '';
+  if (
+    response.status === 404 ||
+    response.status === 405 ||
+    !contentType.toLowerCase().includes('application/json')
+  ) {
+    throw new ApiUnavailableError();
+  }
   const data = (await response.json().catch(() => ({}))) as T & { error?: string };
   if (!response.ok) {
     throw new Error(data.error || `Sunucu hatası (${response.status})`);

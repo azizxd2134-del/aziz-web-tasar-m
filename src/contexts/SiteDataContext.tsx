@@ -20,6 +20,7 @@ import {
 } from '../data/defaultContent';
 import {
   adminApiFetch,
+  ApiUnavailableError,
   db,
   handleFirestoreError,
   OperationType,
@@ -31,8 +32,10 @@ import type {
   SiteContent,
 } from '../types/site';
 import {
+  contactFormSchema,
   getTodayDateKey,
   sanitizePlainText,
+  sanitizeReferrerClient,
   toSafeDocId,
 } from '../utils/validation';
 
@@ -127,34 +130,82 @@ export function SiteDataProvider({ children }: { children: React.ReactNode }) {
     sessionStorage.setItem(sessionKey, '1');
 
     const deviceType: 'desktop' | 'mobile' = window.innerWidth < 768 ? 'mobile' : 'desktop';
+    const rawPath = window.location.pathname || '/';
+    const safePath = sanitizePlainText(rawPath.startsWith('/') ? rawPath : '/', 160);
+    const safeReferrer = sanitizeReferrerClient(document.referrer || '');
+
+    const writeVisitorLog = async (meta: {
+      ip: string;
+      path: string;
+      deviceType: 'desktop' | 'mobile';
+      referrer: string;
+      dateKey: string;
+    }) => {
+      const logId = `vis_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      try {
+        await setDoc(doc(db, 'visitor_logs', logId), {
+          ip: sanitizePlainText(meta.ip, 64),
+          path: sanitizePlainText(meta.path, 160),
+          deviceType: meta.deviceType,
+          referrer: sanitizePlainText(meta.referrer, 240),
+          dateKey: meta.dateKey,
+          createdAt: serverTimestamp(),
+        });
+      } catch {
+        // Non-blocking audit log
+      }
+    };
+
     fetch('/api/analytics/track', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        path: window.location.pathname,
+        path: safePath,
         referrer: document.referrer || '',
         deviceType,
       }),
     })
-      .then((res) => (res.ok ? res.json() : null))
-      .then(async (meta) => {
-        if (!meta || !meta.ok) return;
-        const logId = `vis_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        try {
-          await setDoc(doc(db, 'visitor_logs', logId), {
-            ip: sanitizePlainText(String(meta.ip || 'unknown'), 64),
-            path: sanitizePlainText(String(meta.path || '/'), 160),
-            deviceType: meta.deviceType === 'mobile' ? 'mobile' : 'desktop',
-            referrer: sanitizePlainText(String(meta.referrer || 'Doğrudan'), 240),
-            dateKey: String(meta.dateKey || getTodayDateKey()),
-            createdAt: serverTimestamp(),
+      .then(async (res) => {
+        const ct = res.headers.get('content-type') || '';
+        if (res.ok && ct.toLowerCase().includes('application/json')) {
+          const meta = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            ip?: string;
+            path?: string;
+            deviceType?: string;
+            referrer?: string;
+            dateKey?: string;
+          } | null;
+          if (meta && meta.ok) {
+            await writeVisitorLog({
+              ip: String(meta.ip || 'unknown'),
+              path: String(meta.path || safePath),
+              deviceType: meta.deviceType === 'mobile' ? 'mobile' : 'desktop',
+              referrer: String(meta.referrer || safeReferrer),
+              dateKey: String(meta.dateKey || getTodayDateKey()),
+            });
+            return;
+          }
+        }
+        // Static host fallback (e.g. GitHub Pages without Express API)
+        if (res.status === 404 || res.status === 405 || !ct.toLowerCase().includes('application/json')) {
+          await writeVisitorLog({
+            ip: 'static-host',
+            path: safePath,
+            deviceType,
+            referrer: safeReferrer,
+            dateKey: getTodayDateKey(),
           });
-        } catch {
-          // Non-blocking audit log
         }
       })
-      .catch(() => {
-        // Non-blocking telemetry
+      .catch(async () => {
+        await writeVisitorLog({
+          ip: 'static-host',
+          path: safePath,
+          deviceType,
+          referrer: safeReferrer,
+          dateKey: getTodayDateKey(),
+        });
       });
   }, []);
 
@@ -333,44 +384,117 @@ export function SiteDataProvider({ children }: { children: React.ReactNode }) {
     website?: string;
     deviceType: 'desktop' | 'mobile';
   }) {
-    // Step 1: Server-side IP block, rate limit, honeypot & Zod validation
-    const validateRes = await fetch('/api/contact/validate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const validated = (await validateRes.json().catch(() => ({}))) as {
-      ok?: boolean;
-      error?: string;
-      ipAddress?: string;
-      deviceType?: 'desktop' | 'mobile';
-      sanitized?: {
-        senderName: string;
-        phone: string;
-        email: string;
-        serviceType: string;
-        message: string;
-      };
-    };
+    let ipAddress = 'unknown';
+    let resolvedDeviceType: 'desktop' | 'mobile' = payload.deviceType === 'mobile' ? 'mobile' : 'desktop';
+    let sanitized: {
+      senderName: string;
+      phone: string;
+      email: string;
+      serviceType: string;
+      message: string;
+    } | null = null;
 
-    if (!validateRes.ok || !validated.ok || !validated.sanitized) {
-      throw new Error(validated.error || 'Mesajınız doğrulanamadı. Lütfen bilgileri kontrol ediniz.');
+    // Step 1: Prefer Express server-side validation, IP blocking & rate limiting when available
+    let usedStaticFallback = false;
+    try {
+      const validateRes = await fetch('/api/contact/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const contentType = validateRes.headers.get('content-type') || '';
+
+      if (
+        validateRes.status === 404 ||
+        validateRes.status === 405 ||
+        !contentType.toLowerCase().includes('application/json')
+      ) {
+        usedStaticFallback = true;
+      } else {
+        const validated = (await validateRes.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          ipAddress?: string;
+          deviceType?: 'desktop' | 'mobile';
+          sanitized?: {
+            senderName: string;
+            phone: string;
+            email: string;
+            serviceType: string;
+            message: string;
+          };
+        };
+
+        if (!validateRes.ok || !validated.ok || !validated.sanitized) {
+          throw new Error(
+            validated.error || 'Mesajınız doğrulanamadı. Lütfen bilgileri kontrol ediniz.'
+          );
+        }
+
+        ipAddress = sanitizePlainText(validated.ipAddress || 'unknown', 64);
+        resolvedDeviceType = validated.deviceType === 'mobile' ? 'mobile' : 'desktop';
+        sanitized = validated.sanitized;
+      }
+    } catch (error) {
+      if (error instanceof TypeError) {
+        usedStaticFallback = true;
+      } else {
+        throw error;
+      }
+    }
+
+    // Step 1b: Static host fallback (GitHub Pages) — validate locally before Firestore rules check
+    if (usedStaticFallback) {
+      if (payload.website && payload.website.trim().length > 0) {
+        throw new Error('Mesajınız doğrulanamadı.');
+      }
+      const cooldownKey = 'del_last_msg_ts';
+      const lastSent = Number(sessionStorage.getItem(cooldownKey) || '0');
+      if (Date.now() - lastSent < 15_000) {
+        throw new Error('Çok sık mesaj gönderildi. Lütfen kısa bir süre sonra tekrar deneyiniz.');
+      }
+      const parsed = contactFormSchema.safeParse({
+        senderName: payload.senderName,
+        phone: payload.phone,
+        email: payload.email,
+        serviceType: payload.serviceType,
+        message: payload.message,
+        website: payload.website || '',
+      });
+      if (!parsed.success) {
+        throw new Error(parsed.error.issues[0]?.message || 'Lütfen form alanlarını kontrol ediniz.');
+      }
+      ipAddress = 'static-host';
+      sanitized = {
+        senderName: sanitizePlainText(parsed.data.senderName, 100),
+        phone: sanitizePlainText(parsed.data.phone, 30),
+        email: sanitizePlainText(parsed.data.email, 120),
+        serviceType: sanitizePlainText(parsed.data.serviceType || 'Genel', 100),
+        message: sanitizePlainText(parsed.data.message, 2000),
+      };
+    }
+
+    if (!sanitized) {
+      throw new Error('Mesajınız doğrulanamadı. Lütfen bilgileri kontrol ediniz.');
     }
 
     // Step 2: Persist directly to Firestore messages collection
     const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     try {
       await setDoc(doc(db, 'messages', msgId), {
-        senderName: validated.sanitized.senderName,
-        phone: validated.sanitized.phone,
-        email: validated.sanitized.email,
-        serviceType: validated.sanitized.serviceType,
-        message: validated.sanitized.message,
+        senderName: sanitized.senderName,
+        phone: sanitized.phone,
+        email: sanitized.email,
+        serviceType: sanitized.serviceType,
+        message: sanitized.message,
         status: 'Yeni',
-        ipAddress: sanitizePlainText(validated.ipAddress || 'unknown', 64),
-        deviceType: validated.deviceType === 'mobile' ? 'mobile' : 'desktop',
+        ipAddress,
+        deviceType: resolvedDeviceType,
         createdAt: serverTimestamp(),
       });
+      if (usedStaticFallback) {
+        sessionStorage.setItem('del_last_msg_ts', String(Date.now()));
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `messages/${msgId}`);
     }
@@ -379,10 +503,17 @@ export function SiteDataProvider({ children }: { children: React.ReactNode }) {
   async function syncBlockedIpsToServer(
     rules: Array<{ ip: string; reason: string; blockedBy: string }>
   ) {
-    await adminApiFetch('/api/admin/blocked-ips/sync', {
-      method: 'POST',
-      body: JSON.stringify({ rules }),
-    });
+    try {
+      await adminApiFetch('/api/admin/blocked-ips/sync', {
+        method: 'POST',
+        body: JSON.stringify({ rules }),
+      });
+    } catch (error) {
+      if (error instanceof ApiUnavailableError) {
+        return;
+      }
+      throw error;
+    }
   }
 
   // Keep unused imports clean (getDocs/orderBy/limit/updateDoc available for admin dashboard directly)
